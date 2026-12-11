@@ -226,6 +226,36 @@ test_image_span_copy_image()
 
 template<typename T = float>
 void
+test_image_span_copy_image_planar()
+{
+    // Interleaved src -> planar dst takes the general-case copy_image path.
+    // width != nchannels so a wrong loop bound can't pass by accident.
+    print("\nTesting copy_image interleaved -> planar {}\n",
+          TypeDescFromC<T>::value());
+    const uint32_t nc = 3, w = 5, h = 2;
+    const size_t npix = size_t(w) * h;
+    std::vector<T> sbuf(npix * nc);
+    for (size_t i = 0; i < sbuf.size(); ++i)
+        sbuf[i] = T(i + 1);
+    const T canary = T(99);
+    std::vector<T> dbuf(npix * nc + 4, canary);
+    image_span<const T> sispan(sbuf.data(), nc, w, h, 1);
+    image_span<T> dispan(dbuf.data(), nc, w, h, 1, sizeof(T) * npix,
+                         sizeof(T), sizeof(T) * w, sizeof(T) * npix);
+    OIIO_CHECK_ASSERT(copy_image(dispan, sispan));
+    bool ok = true;
+    for (uint32_t c = 0; c < nc; ++c)
+        for (size_t p = 0; p < npix; ++p)
+            ok &= (dbuf[c * npix + p] == sbuf[p * nc + c]);
+    OIIO_CHECK_ASSERT(ok);
+    for (size_t i = npix * nc; i < dbuf.size(); ++i)
+        OIIO_CHECK_EQUAL(dbuf[i], canary);
+}
+
+
+
+template<typename T = float>
+void
 test_image_span_contiguize()
 {
     // Benchmark old (ptr) versus new (span) contiguize functions
@@ -640,6 +670,8 @@ main(int argc, char* argv[])
     test_image_span_copy_image<float>();
     test_image_span_copy_image<uint16_t>();
     test_image_span_copy_image<uint8_t>();
+    test_image_span_copy_image_planar<float>();
+    test_image_span_copy_image_planar<uint8_t>();
 
     test_image_span_contiguize<float>();
     test_image_span_contiguize<uint16_t>();

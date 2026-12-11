@@ -1278,7 +1278,7 @@ copy_image(const image_span<std::byte>& dst,
             for (uint32_t x = 0; x < src.width(); ++x) {
                 std::byte* dpel       = dscanline + x * dst.xstride();
                 const std::byte* spel = sscanline + x * src.xstride();
-                for (uint32_t c = 0; x < src.nchannels(); ++c) {
+                for (uint32_t c = 0; c < src.nchannels(); ++c) {
                     memcpy(dpel + c * dst.chanstride(),
                            spel + c * src.chanstride(), chunksize);
                 }
