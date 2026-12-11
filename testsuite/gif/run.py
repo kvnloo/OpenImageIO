@@ -55,3 +55,6 @@ if subprocess.call ([pythonbin, "-c", "import OpenImageIO"],
     redirect_push ("seek.txt")
     command += pythonbin + " src/test_gif_seek.py " + redirect + " ;"
     redirect_pop ()
+    redirect_push ("alpha.txt")
+    command += pythonbin + " src/test_gif_alpha.py " + redirect + " ;"
+    redirect_pop ()

@@ -1,0 +1,5 @@
+subimage 0 nchannels: 4 channels: R,G,B,A alpha_channel: 3
+subimage 1 nchannels: 4 channels: R,G,B,A alpha_channel: 3
+subimage 2 nchannels: 4 channels: R,G,B,A alpha_channel: 3
+subimage 3 nchannels: 4 channels: R,G,B,A alpha_channel: 3
+Done.
