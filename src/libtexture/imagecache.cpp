@@ -792,7 +792,7 @@ ImageCacheFile::open(ImageCachePerThreadInfo* thread_info)
     //! helper: use `return invalid_file("error message")` whenever an error occurs
     auto invalid_file = [&](string_view error) -> std::shared_ptr<ImageInput> {
         inp.reset();
-        mark_broken(error);  // Note: this already calls invalidate_spec()
+        mark_broken(error);  // Note: invalidates spec if not yet valid
         return {};
     };
 
@@ -1546,7 +1546,12 @@ ImageCacheFile::mark_broken(string_view error)
         error = string_view("unknown error");
     m_broken_message = error;
     imagecache().error("{}", error);
-    invalidate_spec();
+    // Only clear cached spec storage if we have not yet published a valid
+    // spec (initial open). If a previously opened file fails to reopen while
+    // reading tiles, active lookups and concurrent threads may still hold
+    // lock-free references to m_subimages / m_pool_specs / m_pool_dims.
+    if (!validspec())
+        invalidate_spec();
 }
 
 
@@ -2868,7 +2873,9 @@ bool
 ImageCacheImpl::find_tile_main_cache(const TileID& id, ImageCacheTileRef& tile,
                                      ImageCachePerThreadInfo* thread_info)
 {
-    OIIO_DASSERT(!id.file().broken());
+    // Note: id.file().broken() can become true mid-lookup if an earlier tile
+    // or mip level failed to reopen/read; tile->read() checks m_broken via
+    // read_tile()/open() and marks the tile invalid cleanly.
     ImageCacheStatistics& stats(thread_info->m_stats);
 
     ++stats.find_tile_microcache_misses;

@@ -3,6 +3,7 @@
 // https://github.com/AcademySoftwareFoundation/OpenImageIO
 
 
+#include <OpenImageIO/Imath.h>
 #include <OpenImageIO/filesystem.h>
 #include <OpenImageIO/imagebuf.h>
 #include <OpenImageIO/imagebufalgo.h>
@@ -11,6 +12,7 @@
 #include <OpenImageIO/texture.h>
 #include <OpenImageIO/unittest.h>
 
+#include <atomic>
 #include <iostream>
 
 using namespace OIIO;
@@ -819,6 +821,139 @@ test_failed_read(bool tiled, int autotile)
 }
 
 
+static std::atomic<int> s_reopen_fail_opens { 0 };
+static int s_reopen_fail_channels = 1;
+
+// Reader whose first open() succeeds with valid metadata, but whose subsequent
+// reopen() fails after the handle has been closed (e.g., due to max_open_files
+// eviction or transient I/O errors).
+class ReopenFailInput final : public ImageInput {
+public:
+    const char* format_name() const override { return "reopenfail"; }
+    bool open(const std::string& /*name*/, ImageSpec& newspec) override
+    {
+        if (s_reopen_fail_opens.fetch_add(1) > 0) {
+            errorfmt("simulated reopen failure");
+            return false;
+        }
+        m_spec = ImageSpec(64, 64, s_reopen_fail_channels, TypeFloat);
+        m_spec.tile_width  = 32;
+        m_spec.tile_height = 32;
+        if (s_reopen_fail_channels == 2)
+            m_spec.alpha_channel = 1;
+        newspec = m_spec;
+        return true;
+    }
+    bool close() override { return true; }
+    bool read_native_scanline(int /*subimage*/, int /*miplevel*/, int /*y*/,
+                              int /*z*/, void* /*data*/) override
+    {
+        errorfmt("unexpected scanline read");
+        return false;
+    }
+    bool read_native_tile(int /*subimage*/, int /*miplevel*/, int /*x*/,
+                          int /*y*/, int /*z*/, void* /*data*/) override
+    {
+        errorfmt("unexpected tile read");
+        return false;
+    }
+};
+
+
+
+// Regression test for heap-use-after-free when a previously opened texture
+// fails to reopen during tile reading while TextureSystem holds references to
+// its ImageSpec / SubimageInfo (e.g., for gray_to_rgb promotion or multi-tile
+// sampling).
+static void
+test_reopen_failure()
+{
+    print("\nTesting texture lookup reopen failure with gray_to_rgb\n");
+
+    auto run_case = [](int src_channels, int req_channels, bool env_lookup) {
+        s_reopen_fail_opens.store(0);
+        s_reopen_fail_channels = src_channels;
+
+        auto ic = ImageCache::create(false);
+        auto ts = TextureSystem::create(false, ic);
+        ts->attribute("gray_to_rgb", 1);
+
+        ustring name(Strutil::format("reopen_fail_{}_{}_{}.tif", src_channels,
+                                     req_channels, int(env_lookup)));
+        ImageInput::Creator creator = []() -> ImageInput* {
+            return new ReopenFailInput();
+        };
+        OIIO_CHECK_ASSERT(ic->add_file(name, creator));
+
+        // First access opens the file and caches its valid ImageSpec.
+        int res[2] = { 0, 0 };
+        OIIO_CHECK_ASSERT(ts->get_texture_info(name, 0, ustring("resolution"),
+                                               TypeDesc(TypeDesc::INT, 2),
+                                               res));
+        OIIO_CHECK_EQUAL(res[0], 64);
+        OIIO_CHECK_EQUAL(res[1], 64);
+        OIIO_CHECK_EQUAL(s_reopen_fail_opens.load(), 1);
+
+        // Close the underlying ImageInput handle while keeping the cached spec.
+        ic->close(name);
+
+        TextureOpt opt;
+        opt.interpmode = TextureOpt::InterpBilinear;
+        opt.mipmode    = TextureOpt::MipModeNoMIP;
+
+        alignas(16) float result[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+        bool ok                     = true;
+        if (env_lookup) {
+            Imath::V3f R(1.0f, 0.0f, 0.0f);
+            Imath::V3f dRdx(0.01f, 0.0f, 0.0f);
+            Imath::V3f dRdy(0.0f, 0.01f, 0.0f);
+            ok = ts->environment(name, opt, R, dRdx, dRdy, req_channels,
+                                 result);
+        } else {
+            // Sample at (0.5, 0.5) with bilinear filtering to straddle tile
+            // boundaries across 32x32 tiles in the 64x64 image.
+            ok = ts->texture(name, opt, 0.5f, 0.5f, 0.01f, 0.0f, 0.0f, 0.01f,
+                             req_channels, result);
+        }
+        OIIO_CHECK_FALSE(ok);
+        OIIO_CHECK_EQUAL(s_reopen_fail_opens.load(), 2);
+        OIIO_CHECK_ASSERT(ts->has_error() || ic->has_error());
+        ts->geterror();
+        ic->geterror();
+
+        // Subsequent lookups and stats queries must treat the file as broken
+        // cleanly without crashing.
+        ok = ts->texture(name, opt, 0.25f, 0.25f, 0.0f, 0.0f, 0.0f, 0.0f,
+                         req_channels, result);
+        OIIO_CHECK_FALSE(ok);
+        ts->geterror();
+        ic->geterror();
+        ImageSpec after_spec;
+        OIIO_CHECK_FALSE(ic->get_imagespec(name, after_spec));
+        ic->geterror();
+        std::string stats = ic->getstats(5);
+        OIIO_CHECK_ASSERT(!stats.empty());
+
+        // Explicitly invalidating the file should clear both broken state and
+        // cached spec so a subsequent open can succeed cleanly.
+        ic->invalidate(name);
+        s_reopen_fail_opens.store(0);
+        int res2[2] = { 0, 0 };
+        OIIO_CHECK_ASSERT(ts->get_texture_info(name, 0, ustring("resolution"),
+                                               TypeDesc(TypeDesc::INT, 2),
+                                               res2));
+        OIIO_CHECK_EQUAL(res2[0], 64);
+        OIIO_CHECK_EQUAL(res2[1], 64);
+    };
+
+    // 1-channel gray -> 3-channel RGB (simd_copy path)
+    run_case(1, 3, false);
+    // 2-channel RA -> 4-channel RGBA (aligned 4-float non-simd_copy path)
+    run_case(2, 4, false);
+    // 1-channel gray -> 3-channel RGB via environment lookup
+    run_case(1, 3, true);
+}
+
 
 int
 main(int /*argc*/, char* /*argv*/[])
@@ -845,6 +980,7 @@ main(int /*argc*/, char* /*argv*/[])
     test_failed_read(false, 0);
     test_failed_read(false, 16);
     test_failed_read(true, 0);
+    test_reopen_failure();
 
     auto ic = ImageCache::create();
     Strutil::print("\n\n{}\n", ic->getstats(5));
